@@ -2,8 +2,10 @@ use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use ecdsa::signature::{Signer as _, Verifier as _};
-use rand::RngCore;
+use ecdsa::{
+    elliptic_curve::Generate as _,
+    signature::{Signer as _, Verifier as _},
+};
 
 type Curve = p256::NistP256;
 type Key = ecdsa::SigningKey<Curve>;
@@ -21,7 +23,7 @@ pub struct SigningKey(Key);
 impl DeviceID {
     pub fn new(signing_key: &SigningKey) -> Self {
         let mut random_data = [0u8; RAW_DEVICE_ID_LEN];
-        rand::thread_rng().fill_bytes(&mut random_data);
+        rand::fill(&mut random_data);
 
         // The signature proves that this server created the ID.
         let sig: Signature = signing_key.0.sign(&random_data);
@@ -75,7 +77,7 @@ impl SigningKey {
     }
 
     pub fn generate() -> Self {
-        SigningKey(Key::random(&mut rand::thread_rng()))
+        SigningKey(Key::generate())
     }
 
     pub fn to_base64(&self) -> String {

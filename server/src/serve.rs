@@ -57,10 +57,10 @@ pub async fn serve(
 
     info!("Starting server on http://{}", listen_address);
 
-    axum::Server::bind(&listen_address)
-        .serve(app.into_make_service())
+    let listener = tokio::net::TcpListener::bind(listen_address)
         .await
-        .context("server error")
+        .context("error binding listen address")?;
+    axum::serve(listener, app).await.context("server error")
 }
 
 async fn healthcheck_handler() -> &'static str {
@@ -100,7 +100,7 @@ async fn receive_binary_message(socket: &mut WebSocket) -> Result<Option<Vec<u8>
     };
 
     match msg {
-        Message::Binary(x) => Ok(Some(x)),
+        Message::Binary(x) => Ok(Some(x.into())),
         Message::Close(_) => Ok(None),
         _ => {
             // ignore error here, this is a message sent just before closing the connection
