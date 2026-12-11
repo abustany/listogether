@@ -329,10 +329,23 @@ class ListStore {
     await this.updateListIds(listIds, `Remove list ${id}`, (ids) => ids.splice(idx, 1));
   }
 
-  async updateList(listId: string, changes: ListChange[]): Promise<List> {
-    const list = await storage.loadDoc<List>(listId, await this.getActorId());
-    if (list === null) throw new Error(`list ${listId} does not exist`);
-    if (changes.length === 0) return list;
+  // Applies the changes to the version of the list at baseHeads, which is the
+  // one the editor shows, and merges the result into the latest version. The
+  // changes use indexes, which only point to the right items in that version.
+  //
+  // Returns the heads of the base version with the changes applied: the next
+  // changes from the same editor must be applied on top of them. They do not
+  // include the changes merged from other devices, which the editor does not
+  // show yet.
+  async updateList(listId: string, baseHeads: Automerge.Heads, changes: ListChange[]): Promise<Automerge.Heads> {
+    const actor = await this.getActorId();
+    const latest = await storage.loadDoc<List>(listId, actor);
+    if (latest === null) throw new Error(`list ${listId} does not exist`);
+    if (changes.length === 0) return baseHeads;
+
+    if (Automerge.getMissingDeps(latest, baseHeads).length > 0) {
+      throw new Error(`list ${listId} does not contain the base version of the changes`);
+    }
 
     const changelog = changes.reduce((log, change) => {
       log += describeChange(change);
@@ -340,15 +353,40 @@ class ListStore {
       return log;
     }, "");
 
-    const updated = Automerge.change(list, { message: changelog, time: unixTimestamp() }, (doc) => {
+    const changeOptions = { message: changelog, time: unixTimestamp() };
+    const applyChanges = (doc: List) => {
       changes.forEach((c) => {
         applyChange(doc, c);
       });
-    });
+    };
 
-    await this.saveList(updated);
+    const base = Automerge.view(latest, baseHeads);
 
-    return updated;
+    // The server only accepts changes with the device ID as actor, so the base
+    // version is forked with the same actor. If the latest version has changes
+    // from this actor that are not in the base version (another tab on the same
+    // device), the new change would reuse their sequence number and the merge
+    // would fail. Apply the changes to the latest version then, as if the user
+    // saw it.
+    const hasOwnChangesAfterBase = Automerge.getChanges(base, latest).some(
+      (c) => Automerge.decodeChange(c).actor === actor,
+    );
+
+    if (hasOwnChangesAfterBase) {
+      captureException(new Error(`list ${listId} has changes from this device after the base version`));
+      const updated = Automerge.change(latest, changeOptions, applyChanges);
+      await this.saveList(updated);
+      return Automerge.getHeads(updated);
+    }
+
+    // In automerge 2.0.2, the object returned by view (and so by clone and
+    // change after it) can have the wrong list lengths when items were deleted
+    // after baseHeads. Only read the document through the proxy in change,
+    // which reads the forked document directly.
+    const edited = Automerge.change(Automerge.clone(base, { actor }), changeOptions, applyChanges);
+    await this.saveList(Automerge.merge(latest, edited));
+
+    return Automerge.getHeads(edited);
   }
   async syncDocument<T>(ws: WebSocket, docId: string, doc: Automerge.Doc<T>): Promise<Automerge.Doc<T>> {
     let syncState = (await storage.loadSyncState(docId)) ?? Automerge.initSyncState();
@@ -524,7 +562,7 @@ interface IListStoreContext {
   getLastSyncTime(): Date | undefined;
   addList(name: string): Promise<string>;
   deleteList(id: string): Promise<void>;
-  updateList(listId: string, changes: ListChange[]): Promise<void>;
+  updateList(listId: string, baseHeads: Automerge.Heads, changes: ListChange[]): Promise<Automerge.Heads>;
   sync(): void;
   importList(docId: string): Promise<List>;
   isSynchronizing(): boolean;
@@ -594,16 +632,17 @@ export function ListStoreProvider(props: ParentProps) {
         p.sync();
       });
     },
-    async updateList(listId: string, changes: ListChange[]): Promise<void> {
+    async updateList(listId: string, baseHeads: Automerge.Heads, changes: ListChange[]): Promise<Automerge.Heads> {
       return queueOp(async () => {
         if (getLists === undefined) await refetchLists();
 
-        if (changes.length === 0) return;
+        if (changes.length === 0) return baseHeads;
         // TODO: implement optimistic update?
 
-        await listStore.updateList(listId, changes);
+        const heads = await listStore.updateList(listId, baseHeads, changes);
         await refetchLists();
         p.sync();
+        return heads;
       });
     },
     sync(): void {

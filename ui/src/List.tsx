@@ -1,3 +1,4 @@
+import * as Automerge from "@automerge/automerge";
 import { batch, Component, For, onCleanup, Match, Show, Switch } from "solid-js";
 import { A } from "@solidjs/router";
 import { makeEventListener } from "@solid-primitives/event-listener";
@@ -48,6 +49,10 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
 
   const refs = createInputRefs();
 
+  // The version of the list that the editor shows, which the queued changes
+  // apply to.
+  let baseHeads = Automerge.getHeads(props.list);
+
   const save = async () => {
     if (!props.list) return;
 
@@ -55,7 +60,7 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
       renameList(nameInputRef.value);
     }
 
-    await updateList(props.list.id, changes);
+    baseHeads = await updateList(props.list.id, baseHeads, changes);
   };
 
   makeEventListener(window, "blur", async () => {
