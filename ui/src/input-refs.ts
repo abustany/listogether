@@ -62,6 +62,42 @@ export function nextInputRefPath(
   return undefined; // nothing after last item of last section
 }
 
+// The text of an editor element: an input, or a contenteditable element.
+export function elementText(el: HTMLElement): string {
+  return el instanceof HTMLInputElement ? el.value : (el.textContent ?? "");
+}
+
+export function caretOffset(el: HTMLElement): number {
+  // Text inputs have their own selection, which is not reflected in the
+  // document selection.
+  if (el instanceof HTMLInputElement) return el.selectionEnd ?? 0;
+
+  const selection = getSelection();
+  return selection !== null && selection.rangeCount > 0 ? selection.getRangeAt(0).endOffset : 0;
+}
+
+// Contenteditable editor elements hold at most one text node.
+export function placeCaret(el: HTMLElement, offset: number) {
+  if (el instanceof HTMLInputElement) {
+    const clamped = Math.min(offset, el.value.length);
+    el.setSelectionRange(clamped, clamped);
+    return;
+  }
+
+  const range = document.createRange();
+  const text = el.firstChild;
+  if (text instanceof Text) {
+    range.setStart(text, Math.min(offset, text.length));
+  } else {
+    range.setStart(el, 0);
+  }
+  range.collapse(true);
+
+  const selection = getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+}
+
 function moveCaretToEnd(el: HTMLElement) {
   if (el instanceof HTMLInputElement) {
     el.setSelectionRange(el.value.length, el.value.length);
@@ -85,6 +121,11 @@ export function createInputRefs() {
 
   return {
     get: (path: string) => refs.get(path),
+
+    pathOf(el: Element): string | undefined {
+      for (const [path, ref] of refs) if (ref === el) return path;
+      return undefined;
+    },
 
     set(el: HTMLElement, sectionIdx?: number, itemIdx?: number) {
       refs.set(inputRefPath(sectionIdx, itemIdx), el);
@@ -118,27 +159,14 @@ export function createInputRefs() {
     // Moves the focus to the element at path once it has been rendered,
     // keeping the caret at the same offset as in source.
     restoreCaretPositionAtNextTick(source: HTMLElement, path: string) {
-      // Text inputs have their own selection, which is not reflected in the
-      // document selection.
-      const selectionEnd =
-        source instanceof HTMLInputElement
-          ? (source.selectionEnd ?? 0)
-          : (getSelection()?.getRangeAt(0).endOffset ?? 0);
+      const offset = caretOffset(source);
 
       const afterTick = () => {
         const el = refs.get(path);
         if (!el) return;
 
         el.focus();
-
-        if (el instanceof HTMLInputElement) {
-          el.setSelectionRange(selectionEnd, selectionEnd);
-          return;
-        }
-
-        const newSelectionRange = getSelection()?.getRangeAt(0);
-        newSelectionRange?.setStart(newSelectionRange.endContainer, selectionEnd);
-        newSelectionRange?.setEnd(newSelectionRange.endContainer, selectionEnd);
+        placeCaret(el, offset);
       };
 
       setTimeout(afterTick, 0);

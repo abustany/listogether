@@ -23,6 +23,7 @@ export const locators = (page: Page) => {
     menuItem: (name: string) => page.getByRole("menu", { name: "Section" }).getByRole("menuitem", { name }),
     selectedRows: page.locator("[data-selected]"),
     banner: page.getByRole("toolbar", { name: "Selection" }),
+    updatedBanner: page.getByRole("status").filter({ hasText: "This list was changed on another device." }),
   };
 };
 

@@ -1,6 +1,6 @@
 import { Component } from "solid-js";
 
-const bannerButton =
+export const bannerButton =
   "border-0 rounded-full px-3 py-1 bg-white/15 text-inherit cursor-pointer hover:bg-white/25 disabled:opacity-40 disabled:cursor-default disabled:hover:bg-white/15";
 
 export const SelectionBanner: Component<{

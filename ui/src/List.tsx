@@ -1,5 +1,18 @@
 import * as Automerge from "@automerge/automerge";
-import { batch, Component, For, onCleanup, Match, Show, Switch } from "solid-js";
+import {
+  batch,
+  Component,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  onMount,
+  Match,
+  Show,
+  Switch,
+} from "solid-js";
 import { A } from "@solidjs/router";
 import { makeEventListener } from "@solid-primitives/event-listener";
 
@@ -11,20 +24,47 @@ import { createListEditor } from "./ListEditor";
 import { cn } from "./cn";
 import { createListSelection, Row, rowKey, selectableRows } from "./ListSelection";
 import { createSelectionInput } from "./selection-input";
-import { createInputRefs, inputRefPath, nextInputRefPath, previousInputRefPath } from "./input-refs";
+import {
+  caretOffset,
+  createInputRefs,
+  elementText,
+  inputRefPath,
+  nextInputRefPath,
+  placeCaret,
+  previousInputRefPath,
+} from "./input-refs";
 import { SelectionBanner } from "./SelectionBanner";
+import { ListUpdatedBanner } from "./ListUpdatedBanner";
 import { SectionMenu } from "./SectionMenu";
 import { useBackToLists } from "./back-to-lists";
 import { listTitleTransitionName } from "./view-transition";
+import { createWindowActive } from "./window-active";
 
 const selectedRow = "bg-[#b3d7ff]";
 
 const transparentInput = "m-0 text-[inherit] border-0 outline-0 bg-inherit";
 
-const ListLoaded: Component<{ list: ListSchema }> = (props) => {
-  const { updateList } = useLists();
+// Where the user was in the editor, so that they keep their place when the
+// editor is mounted again to show changes from other devices.
+type EditorRestore = {
+  scrollTop: number;
+  focus: { path: string; caret: number; text: string } | null;
+};
+
+const reportSaveError = (e: unknown) => {
+  console.error("saving the list failed", e);
+  captureException(e);
+};
+
+const ListLoaded: Component<{
+  list: ListSchema;
+  restore: EditorRestore | null;
+  onReload: (restore: EditorRestore) => void;
+}> = (props) => {
+  const { updateList, remoteChangeCount } = useLists();
   const backToLists = useBackToLists();
 
+  let rootRef: HTMLDivElement;
   let nameInputRef: HTMLInputElement;
 
   // The name is only set when the editor is created: the lists are reloaded
@@ -36,6 +76,7 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
     sections,
     takeChanges,
     restoreChanges,
+    hasPendingChanges,
 
     renameList,
     appendSection,
@@ -85,14 +126,62 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
   };
 
   const saveInBackground = () => {
-    save().catch((e) => {
-      console.error("saving the list failed", e);
-      captureException(e);
-    });
+    save().catch(reportSaveError);
   };
 
   makeEventListener(window, "blur", saveInBackground);
   onCleanup(saveInBackground);
+
+  const captureRestore = (): EditorRestore => {
+    const active = document.activeElement;
+    const path = active instanceof HTMLElement ? refs.pathOf(active) : undefined;
+
+    return {
+      scrollTop: rootRef.scrollTop,
+      focus:
+        active instanceof HTMLElement && path !== undefined
+          ? { path, caret: caretOffset(active), text: elementText(active) }
+          : null,
+    };
+  };
+
+  let reloading = false;
+
+  // Saves the pending changes, then mounts the editor again with the latest
+  // version of the list. If the save fails, the editor stays as it is, so that
+  // the changes that could not be saved are not lost.
+  const reload = async () => {
+    if (reloading) return;
+    reloading = true;
+
+    try {
+      // The user can edit the list while a save runs.
+      while (props.list && (hasPendingChanges() || nameInputRef.value !== savedName)) await save();
+    } catch (e) {
+      reloading = false;
+      reportSaveError(e);
+      return;
+    }
+
+    props.onReload(captureRestore());
+  };
+
+  onMount(() => {
+    const restore = props.restore;
+    if (restore === null) return;
+
+    rootRef.scrollTop = restore.scrollTop;
+
+    const focus = restore.focus;
+    if (focus === null) return;
+
+    // Changes from other devices can put another element at the same path.
+    const el = refs.get(focus.path);
+    if (el === undefined || elementText(el) !== focus.text) return;
+
+    el.focus({ preventScroll: true });
+    placeCaret(el, focus.caret);
+  });
 
   // Adds a section just before the "new section" placeholder.
   const addSection = (placeholder: HTMLElement, name: string) => {
@@ -320,10 +409,37 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
     scrollToRow: (row) => refs.get(rowKey(row))?.scrollIntoView({ block: "nearest" }),
   });
 
+  // The editor only shows the version of the list it was mounted with.
+  const mountedRemoteChangeCount = remoteChangeCount(props.list.id);
+  const outdated = createMemo(() => remoteChangeCount(props.list.id) > mountedRemoteChangeCount);
+
+  const windowActive = createWindowActive();
+
+  const [editorFocused, setEditorFocused] = createSignal(false);
+  const onFocusOut = () => {
+    // Deleting a row removes the focused element, and the focus only moves to
+    // the previous row after that. Wait for it, so that the editor does not
+    // look idle in between.
+    setTimeout(() => setEditorFocused(rootRef.contains(document.activeElement)), 0);
+  };
+
+  // When the user is not using the editor, mounting it again does not get in
+  // their way.
+  const idle = createMemo(() => !windowActive() || (!editorFocused() && !selection.active()));
+
+  createEffect(
+    on([outdated, idle], ([isOutdated, isIdle]) => {
+      if (isOutdated && isIdle) reload();
+    }),
+  );
+
   return (
     <>
       <div
-        ref={input.ref}
+        ref={(el) => {
+          rootRef = el;
+          input.ref(el);
+        }}
         class={cn(
           "flex-1 max-w-[40rem] p-4 bg-white flex flex-col gap-[0.8rem] overflow-auto",
           selection.active() && "select-none pb-28",
@@ -332,7 +448,11 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
         onPointerMove={input.onPointerMove}
         onMouseDown={input.onMouseDown}
         onClick={input.onClick}
-        onFocusIn={input.onFocusIn}
+        onFocusIn={(ev) => {
+          setEditorFocused(true);
+          input.onFocusIn(ev);
+        }}
+        onFocusOut={onFocusOut}
       >
         <header class="flex items-center gap-[0.2rem] text-[1.5rem] [&>*]:h-[1em] [&>*]:min-w-0">
           <A title="Back to lists" href="/" onClick={backToLists}>
@@ -480,6 +600,15 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
         </For>
       </div>
 
+      <Show when={outdated() && !idle()}>
+        <ListUpdatedBanner
+          onReload={() => {
+            selection.stop();
+            reload();
+          }}
+        />
+      </Show>
+
       <Show when={selection.active()}>
         <SelectionBanner
           summary={selection.summary()}
@@ -499,6 +628,9 @@ export const List: Component<{ id: string }> = (props) => {
   const { getLists } = useLists();
   const findList = () => getLists()?.find((x) => x.id === listId);
 
+  // A new object mounts the editor again.
+  const [mount, setMount] = createSignal<{ restore: EditorRestore | null }>({ restore: null });
+
   return (
     <Switch>
       <Match when={getLists.error !== undefined}>
@@ -511,7 +643,9 @@ export const List: Component<{ id: string }> = (props) => {
         <>&#128373;&#65039; This list was not found :-/</>
       </Match>
       <Match when={findList() !== undefined}>
-        <ListLoaded list={findList()!} />
+        <Show when={mount()} keyed>
+          {(m) => <ListLoaded list={findList()!} restore={m.restore} onReload={(restore) => setMount({ restore })} />}
+        </Show>
       </Match>
     </Switch>
   );
