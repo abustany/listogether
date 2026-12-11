@@ -36,7 +36,6 @@ export function createListEditor(list: ListSchema) {
   const changes: ListChange[] = [];
 
   return {
-    changes,
     sections,
 
     // List
@@ -125,8 +124,19 @@ export function createListEditor(list: ListSchema) {
       setSections(sectionIdx, "items", itemIdx, "checked", checked);
     },
 
-    clearChanges() {
-      changes.splice(0, changes.length);
+    // Empties the queue, and returns the changes it held.
+    takeChanges(): ListChange[] {
+      return changes.splice(0, changes.length);
+    },
+
+    // Puts back changes that takeChanges returned but that could not be saved,
+    // before the changes queued since then.
+    restoreChanges(failed: ListChange[]) {
+      changes.unshift(...failed);
+    },
+
+    hasPendingChanges(): boolean {
+      return changes.length > 0;
     },
   };
 }

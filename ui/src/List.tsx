@@ -4,6 +4,7 @@ import { A } from "@solidjs/router";
 import { makeEventListener } from "@solid-primitives/event-listener";
 
 import { useLists } from "./ListStore";
+import { captureException } from "./errors";
 import { ArrowLeft } from "./icons/ArrowLeft";
 import { List as ListSchema } from "./list-schema";
 import { createListEditor } from "./ListEditor";
@@ -33,8 +34,8 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
 
   const {
     sections,
-    changes,
-    clearChanges,
+    takeChanges,
+    restoreChanges,
 
     renameList,
     appendSection,
@@ -53,21 +54,45 @@ const ListLoaded: Component<{ list: ListSchema }> = (props) => {
   // apply to.
   let baseHeads = Automerge.getHeads(props.list);
 
-  const save = async () => {
+  // props.list.name changes when another device renames the list, so the input
+  // is compared with the name this editor last saved instead.
+  let savedName = initialName;
+
+  const saveNow = async () => {
     if (!props.list) return;
 
-    if (props.list.name !== nameInputRef.value) {
-      renameList(nameInputRef.value);
-    }
+    const name = nameInputRef.value;
+    if (name !== savedName) renameList(name);
 
-    baseHeads = await updateList(props.list.id, baseHeads, changes);
+    const pending = takeChanges();
+    if (pending.length === 0) return;
+
+    try {
+      baseHeads = await updateList(props.list.id, baseHeads, pending);
+      savedName = name;
+    } catch (e) {
+      restoreChanges(pending);
+      throw e;
+    }
   };
 
-  makeEventListener(window, "blur", async () => {
-    await save();
-    clearChanges();
-  });
-  onCleanup(save);
+  // Each save applies its changes on top of the heads returned by the previous
+  // one, so saves must not overlap.
+  let saving: Promise<void> = Promise.resolve();
+  const save = (): Promise<void> => {
+    saving = saving.then(saveNow, saveNow);
+    return saving;
+  };
+
+  const saveInBackground = () => {
+    save().catch((e) => {
+      console.error("saving the list failed", e);
+      captureException(e);
+    });
+  };
+
+  makeEventListener(window, "blur", saveInBackground);
+  onCleanup(saveInBackground);
 
   // Adds a section just before the "new section" placeholder.
   const addSection = (placeholder: HTMLElement, name: string) => {
