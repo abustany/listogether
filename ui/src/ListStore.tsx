@@ -1,5 +1,6 @@
 import * as Automerge from "@automerge/automerge";
-import { ParentProps, createContext, useContext, createSignal, createResource, Resource } from "solid-js";
+import { ParentProps, batch, createContext, useContext, createSignal, createResource, Resource } from "solid-js";
+import { createStore } from "solid-js/store";
 import { makeEventListener } from "@solid-primitives/event-listener";
 import { v4 as uuidv4 } from "uuid";
 import { DBSchema, IDBPDatabase, openDB, StoreNames } from "idb";
@@ -83,6 +84,10 @@ function applyChange(doc: List, c: ListChange): void {
     case "delete-item":
       doc.sections[c.sectionIdx].items.splice(c.itemIdx, 1);
   }
+}
+
+function sameHeads(a: Automerge.Heads, b: Automerge.Heads): boolean {
+  return a.length === b.length && a.every((h) => b.includes(h));
 }
 
 const unixTimestamp = () => Math.floor(Date.now() / 1000);
@@ -504,7 +509,7 @@ class ListStore {
       };
     });
   }
-  async sync(): Promise<void> {
+  async sync(opts?: { onRemoteChange?: (listId: string) => void }): Promise<void> {
     return this.withSyncSocket(async (deviceId, ws) => {
       let listIdsDoc = await this.loadListIds();
 
@@ -523,8 +528,10 @@ class ListStore {
         try {
           console.log(`synchronizing document ${docId}`);
           let doc = (await storage.loadDoc(docId, await this.getActorId())) ?? initDoc<List>(deviceId);
+          const headsBefore = Automerge.getHeads(doc);
           doc = await this.syncDocument(ws, docId, doc);
           await storage.saveDoc(docId, doc);
+          if (opts?.onRemoteChange && !sameHeads(headsBefore, Automerge.getHeads(doc))) opts.onRemoteChange(docId);
         } catch (e) {
           console.error(`error synchronizing document ${docId}: ${e}`);
           throw e;
@@ -566,6 +573,8 @@ interface IListStoreContext {
   sync(): void;
   importList(docId: string): Promise<List>;
   isSynchronizing(): boolean;
+  // Increases each time a sync brings changes from other devices to the list.
+  remoteChangeCount(listId: string): number;
 }
 
 export const ListStoreContext = createContext<IListStoreContext | null>(null);
@@ -578,18 +587,25 @@ export function ListStoreProvider(props: ParentProps) {
     listStore.getLastSyncTime(),
   );
   const [isSynchronizing, setIsSynchronizing] = createSignal<boolean>(false);
+  const [remoteChanges, setRemoteChanges] = createStore<Record<string, number>>({});
 
   const sync = async (): Promise<void> => {
     setIsSynchronizing(true);
+    const changedListIds: string[] = [];
 
     try {
-      await listStore.sync();
+      await listStore.sync({ onRemoteChange: (listId) => changedListIds.push(listId) });
     } catch (e) {
       console.error("sync failed", e, e !== null && typeof e === "object" && "stack" in e ? e.stack : undefined);
       captureException(e);
     } finally {
       setIsSynchronizing(false);
       await refetchLists();
+
+      batch(() => {
+        for (const listId of changedListIds) setRemoteChanges(listId, (remoteChanges[listId] ?? 0) + 1);
+      });
+
       await refetchLastSyncTime();
     }
   };
@@ -657,6 +673,7 @@ export function ListStoreProvider(props: ParentProps) {
       });
     },
     isSynchronizing,
+    remoteChangeCount: (listId) => remoteChanges[listId] ?? 0,
   };
 
   makeEventListener(window, "online", () => {
